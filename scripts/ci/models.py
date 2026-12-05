@@ -24,7 +24,6 @@ HF = os.environ.get("CI_MODEL_ROOT", "/models")
 # Every checkpoint the library supports, by Hugging Face ID under HF, kept on the
 # CI nodes' local disk (`python3 models.py checkpoints`; a staging job with
 # CI_MODEL=all mirrors them), including the models CI cannot serve yet.
-# moonshotai/Kimi-K3.1 is on neither Hugging Face nor the cluster yet.
 CHECKPOINTS = [
     f"{HF}/{repo}"
     for repo in (
@@ -38,10 +37,8 @@ CHECKPOINTS = [
         "moonshotai/Kimi-K3",
         "amd/Kimi-K3-Quark-MXFP4-AttnFP8",
         "RadixArk/Kimi-K3-DSpark",
-        "moonshotai/Kimi-K3.1",
+        "moonshotai/Kimi-K3.1-Pro",
         "RadixArk/Kimi-K3.1-DFlash2",
-        "amd/MiniMax-M3-MXFP4",
-        "Inferact/MiniMax-M3-EAGLE3-GQA",
         "MiniMaxAI/MiniMax-M3.1-Flash",
         "amd/MiniMax-M3.1-Flash-Quark-MXFP4",
         "Qwen/Qwen3.5-397B-A17B-FP8",
@@ -62,9 +59,38 @@ COMMON_KERNEL_TESTS = [
     "test/kernels/test_compiled_dispatch.py",
 ]
 # What a PR's common job leaves to the nightly (pytest -k): the TP4 fault sweep
-# (8 fault runs, 9 of stage A's ~14 minutes). A PR still runs the TP2 fault test
+# (8 fault runs, 9 of `common`'s ~14 minutes). A PR still runs the TP2 fault test
 # and the clean run, so the guard's stop on a fault is checked on every PR.
 PR_COMMON_KERNEL_DESELECT = "not test_fault_stops_every_rank_tp4"
+
+# The PR test's stages, in order: a stage that fails stops the ones after it. The
+# first two are jobs of their own (cpu-tests.yml, then `common`); the rest run in each
+# model's job (run_model.py). (name, what it runs), as the report shows them.
+PR_STAGES = [
+    ("static-checks", "CPU: every test under test/unit, the SGLang contract included"),
+    (
+        "common-runtime",
+        "`common`: the unit tests on a GPU node and the common kernel tests (guard, sync, compiled dispatch)",
+    ),
+    (
+        "server-check",
+        "the PR's server with the monokernels on: startup, routing lines, 8 requests; the serving tests that check routing and KL against prefill",
+    ),
+    (
+        "serving-tests",
+        "the model's other serving tests (MTP verify, per-layer numerics, passkey, GSM8K 200, the fault stop last)",
+    ),
+    (
+        "kernel-tests",
+        "the model's kernel tests at the PR's widths, TP2/TP4, and its kernel timing scripts",
+    ),
+    (
+        "accuracy-and-perf",
+        "the base branch's speed test and timing scripts, then GSM8K with the monokernels on vs off and the PR's speed test (each after an untimed warm-up pass and a cache flush)",
+    ),
+]
+# The tests in a model's serving test file that the server-check stage runs.
+SERVER_CHECK_SELECT = "match_prefill or run_the_monokernels"
 
 # Paths whose change runs every model.
 SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.toml")
@@ -142,9 +168,13 @@ ALPHA = 0.05
 
 # The speed gate, base side (the PR's merge-base) to PR. Every PR fails on a
 # median-TPOT loss of more than PERF_LOSS at a gate (covered) concurrency; at the
-# other measured concurrencies such a loss warns. A [Perf] or [Feat] PR also needs
-# a gain of at least PERF_GAIN at a gate concurrency of one of its models.
-PERF_GAIN, PERF_LOSS = 0.05, 0.02
+# other measured concurrencies such a loss warns. A [Perf] or [Feat] PR's gain is
+# shown, not judged: its author gives the speedup, measured where it applies.
+# PERF_LOSS is above the single-run noise: the same commit timed twice in one job
+# differs by up to ~3.5% in median TPOT (DeepSeek-V4.1, c2-c8: the acceptance
+# length and the other requests' prefills vary from run to run), so a 2% bound
+# failed PRs that changed nothing.
+PERF_LOSS = 0.05
 GAIN_TYPES = ("Perf", "Feat")
 
 MODELS = {
@@ -181,7 +211,7 @@ MODELS = {
         "packages": ["deepseek_v4"],
         "tp": 8,
         "paths": {"DEEPSEEK_V4_PRO_MODEL_PATH": f"{HF}/deepseek-ai/DeepSeek-V4-Pro"},
-        # the README's server: SGLang's two-pool fp8 unified KV
+        # SGLang's two-pool fp8 unified KV
         "model_env": "DEEPSEEK_V4_PRO_MODEL_PATH",
         "env": {
             "SGLANG_HACK_FLASHMLA_BACKEND": "unified_kv_triton",
@@ -272,6 +302,24 @@ MODELS = {
         "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
     },
+    "glm53_mxfp4_tp2": {
+        "name": "GLM-5.3 (MXFP4), TP2",
+        "packages": ["glm53"],
+        "tp": 2,
+        "paths": {"GLM_53_MODEL_PATH": f"{HF}/amd/GLM-5.3-Quark-MXFP4-AttnFP8"},
+        "recipe": ("glm53_server", "TP2_ARGS"),
+        # test_glm53_kernels.py, its TP2 cases included, runs under glm53; the
+        # serving test's recipe is TP8
+        "kernel_tests": [],
+        "e2e_tests": [],
+        "microbench": [
+            "torchrun --nproc-per-node 2 test/kernels/glm53/time_layers.py --kind model --rows 4 --mxfp4"
+        ],
+        "evals": TEXT_EVALS,
+        # decode steps of up to 4 rows (width 4 only at TP2); 8 shows the fallback
+        "concurrency": [1, 2, 4, 8],
+        "gate_concurrency": [1, 4],
+    },
     "glm53_flash": {
         "name": "GLM-5.3-Flash",
         # the weekly run (Saturdays) only: the PR test covers every change to it
@@ -349,53 +397,31 @@ MODELS = {
     },
     "kimi_k31": {
         "name": "Kimi-K3.1",
-        # the weekly run (Saturdays): its unit, kernel and timing tests until it
-        # has a checkpoint and a serving recipe
+        # the weekly run (Saturdays)
         "weekly": True,
         "packages": ["kimi_k31", "kimi_k3"],
         "tp": 8,
-        # moonshotai/Kimi-K3.1; not on the CI nodes yet, and no serving recipe
-        "paths": {},
+        "paths": {
+            "KIMI_K31_MODEL_PATH": f"{HF}/moonshotai/Kimi-K3.1-Pro",
+            "KIMI_K31_DFLASH_MODEL_PATH": f"{HF}/RadixArk/Kimi-K3.1-DFlash2",
+        },
+        "recipe": ("kimi_k31_server", "ARGS"),
         "kernel_tests": ["test/kernels/test_kimi_k31_k1_ring.py"],
-        "e2e_tests": [],
+        "e2e_tests": ["test/e2e/test_kimi_k31_server.py"],
         "microbench": [
             "torchrun --nproc-per-node 8 test/kernels/kimi_k31/layer_bench.py --rows 16,128"
         ],
-        "evals": [],
-        "concurrency": [],
-        "gate_concurrency": [],
-    },
-    "minimax_m3": {
-        "name": "MiniMax-M3 (MXFP4)",
-        # Deprecated on InferenceX (MiniMax-M3.1-Flash replaced it): not in the PR
-        # test, nor in the nightly. A dispatch with models=minimax_m3 still runs it.
-        "pr": False,
-        # SGLang refuses --enable-amd-monokernel for it until both merge
-        "blocked": "needs SGLang's page16 SHUFFLE K/V (sgl-project/sglang#41998, #41708)",
-        "packages": ["minimax_m3", "minimax"],
-        "tp": 4,
-        "paths": {
-            "MINIMAX_M3_MODEL_PATH": f"{HF}/amd/MiniMax-M3-MXFP4",
-            "MINIMAX_M3_EAGLE3_PATH": f"{HF}/Inferact/MiniMax-M3-EAGLE3-GQA",
-        },
-        "recipe": ("minimax_m3_server", "ARGS"),
-        "kernel_tests": [
-            "test/kernels/test_minimax_m3_compile.py",
-            "test/kernels/test_minimax_m3_rows.py",
-        ],
-        "e2e_tests": ["test/e2e/test_minimax_m3_server.py"],
-        "microbench": [],
         "evals": TEXT_EVALS,
-        # EAGLE3 verify steps of 4 rows a request: 4 requests fill the 16-row width
-        "concurrency": [1, 2, 4, 8],
-        "gate_concurrency": [1, 4],
+        # the recipe runs one request a step (DFLASH verify steps of one request)
+        "concurrency": [1],
+        "gate_concurrency": [1],
     },
     "minimax_m31": {
         "name": "MiniMax-M3.1-Flash",
         # the weekly run (Saturdays): its unit and kernel tests (no MI355X launches
         # to serve yet)
         "weekly": True,
-        "packages": ["minimax_m31", "minimax"],
+        "packages": ["minimax_m31"],
         "tp": 4,
         # the launches cover MI350X only; the CI nodes are MI355X
         "gpus": ["mi350x"],
@@ -428,6 +454,27 @@ MODELS = {
         "evals": TEXT_EVALS,
         # EAGLE verify steps of 4 rows a request: 8 requests fill the 32-row width
         "concurrency": [1, 2, 4, 8],
+        "gate_concurrency": [1, 8],
+    },
+    "qwen38_a95b_mxfp4": {
+        "name": "Qwen3.8-2.4T-A95B (MXFP4)",
+        # the weekly run only (Saturdays): InferenceX does not benchmark it, so it
+        # is not in the PR test or the nightly. A dispatch with
+        # models=qwen38_a95b_mxfp4 still runs it.
+        "pr": False,
+        "weekly": True,
+        "packages": ["qwen38_a95b_mxfp4"],
+        "tp": 8,
+        "paths": {
+            "QWEN38_A95B_MXFP4_MODEL_PATH": f"{HF}/amd/Qwen3.8-2.4T-A95B-Quark-MXFP4"
+        },
+        "recipe": ("qwen38_a95b_mxfp4_server", "ARGS"),
+        "kernel_tests": ["test/kernels/test_qwen38_a95b_mxfp4_kernels.py"],
+        "e2e_tests": ["test/e2e/test_qwen38_a95b_mxfp4_server.py"],
+        "microbench": [],
+        "evals": TEXT_EVALS,
+        # decode steps of up to 8 rows
+        "concurrency": [1, 2, 4, 8, 16],
         "gate_concurrency": [1, 8],
     },
     "qwen38_flash_next": {
