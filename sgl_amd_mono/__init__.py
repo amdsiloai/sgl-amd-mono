@@ -28,11 +28,12 @@ SPECS = {
     ("Glm5NextForConditionalGeneration", None): "sgl_amd_mono.glm53_flash.spec:SPEC",
     ("GlmMoeDsaForCausalLM", None): "sgl_amd_mono.glm53.spec:SPEC",
     ("GlmMoeDsaForCausalLMNextN", None): "sgl_amd_mono.glm53.draft:SPEC",
-    ("MiniMaxM3SparseForCausalLM", None): "sgl_amd_mono.minimax.spec:SPEC",
+    # MiniMax-M3.1-Flash, under the MiniMax-M3 architecture
+    ("MiniMaxM3SparseForCausalLM", None): "sgl_amd_mono.minimax_m31.spec:SPEC",
     (
         "MiniMaxM3SparseForConditionalGeneration",
         None,
-    ): "sgl_amd_mono.minimax.spec:SPEC",
+    ): "sgl_amd_mono.minimax_m31.spec:SPEC",
     ("Qwen3_5MoeForCausalLM", None): "sgl_amd_mono.qwen38_a95b_mxfp4.spec:SPEC",
     ("KimiK3ForConditionalGeneration", None): "sgl_amd_mono.kimi_k3.spec:SPEC",
     ("KimiK31ForConditionalGeneration", None): "sgl_amd_mono.kimi_k31.spec:SPEC",
@@ -67,7 +68,14 @@ def register_specs() -> None:
     except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         from sglang.srt.monokernels.spec import register
 
+    # SGLANG_AMD_MONO_MUSE_DRAFT=0: the Muse Spark DFlash2 draft is not registered, so SGLang runs the draft's own
+    # forward (a stack whose draft configuration the draft kernels do not read) while the target runs the kernels
+    skip = set()
+    if os.environ.get("SGLANG_AMD_MONO_MUSE_DRAFT", "1") == "0":
+        skip.add("sgl_amd_mono.muse_spark.draft:SPEC")
     for (architecture, model_type), path in SPECS.items():
+        if path in skip:
+            continue
         register(
             backend=BACKEND, architecture=architecture, path=path, model_type=model_type
         )

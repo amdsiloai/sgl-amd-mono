@@ -1,5 +1,45 @@
 # SGLang-AMD-Mono
 
+AMD monokernels for [SGLang](https://github.com/sgl-project/sglang). For each
+model it covers, this package runs the small-batch decode and verify steps as
+persistent kernels that run most of a decoder layer (its attention, its
+mixture-of-experts block and both tensor-parallel all-reduces) in one or two
+launches, instead of op by op.
+
+The package is an SGLang
+[general plugin](https://github.com/sgl-project/sglang/blob/main/docs/docs/hardware-platforms/plugin.mdx).
+Start SGLang with `--enable-amd-monokernel` and it checks the setup at startup,
+builds the kernels after the model loads, and runs the covered steps with them;
+every other step runs SGLang's own code. Without the flag, SGLang runs untouched.
+
+> **Experimental:** the kernels, the models and setups they cover, and the switch
+> may change.
+
+## Supported models
+
+| Model | GPU | Tensor parallel | Covered steps | Details |
+| --- | --- | --- | --- | --- |
+| DeepSeek-V4.1-Flash | MI350X, MI355X | 2; 4 | Decode, DSpark target verify and draft | [deepseek_v41](sgl_amd_mono/deepseek_v41/spec.py) |
+| GLM-5.3-Flash | MI355X | 2; 4; 8 | Decode and MTP target verify | [glm53_flash](sgl_amd_mono/glm53_flash/spec.py) |
+| GLM-5.3, GLM-5.2 (bf16 or MXFP4) | MI355X | 4; 8; 2 (MXFP4 only) | Decode, MTP target verify and NextN draft | [glm53](sgl_amd_mono/glm53/README.md) |
+| Kimi-K3.1 | MI350X, MI355X | 8 | DSpark and DFLASH target verify | [kimi_k31](sgl_amd_mono/kimi_k31/spec.py) |
+| MiniMax-M3.1-Flash | MI350X | 4 | Decode and DSpark target verify (o_proj and the FFN of the sparse layers) | [minimax_m31](sgl_amd_mono/minimax_m31/spec.py) |
+| Qwen3.5-397B-A17B-FP8 | MI355X | 4; 8 (MTP verify: 4) | Decode and MTP target verify | [qwen35_a17b](sgl_amd_mono/qwen35_a17b/README.md) |
+| Qwen3.8-2.4T-A95B (MXFP4) | MI355X | 8 | Decode and NEXTN target verify | [qwen38_a95b_mxfp4](sgl_amd_mono/qwen38_a95b_mxfp4/README.md) |
+| Qwen3.8-Flash-Next (MXFP4) | MI355X | 1 | NEXTN target verify and MTP draft | [qwen38_flash_next](sgl_amd_mono/qwen38_flash_next/README.md) |
+| Muse Spark (MXFP4) | gfx950, gfx1250 | 8 | DFlash2 target verify and draft; no serving recipe yet | [muse_spark](sgl_amd_mono/muse_spark/spec.py) |
+
+MI350X and MI355X are gfx950. The details give the exact row widths, the launches
+and what each was validated on. DeepSeek-V4-Pro and Kimi-K3 are still in the
+tree but deprecated: their successors above replaced them, and CI runs them only
+on request.
+
+## Installation
+
+Use SGLang's ROCm image, which provides SGLang, FlyDSL and AITER. The package
+needs an SGLang with the monokernel plugin interface
+(`sglang.kernels.plugin_kernels.amd`); the DeepSeek-V4.1-Flash step glue also
+builds HIP C++ at first use, so it needs `hipcc` and `ninja`. Then:
 ## Introduction
 
 **SGLang-AMD-Mono** is the monokernel library of the [SGLang](https://github.com/sgl-project/sglang) framework for AMD Instinct GPUs. A monokernel is a persistent kernel that runs most of a decoder layer, including its attention, its mixture-of-experts block and both tensor-parallel all-reduces, in one or two launches. This removes the launch gaps and collective latency that dominate small-batch decoding.
@@ -57,10 +97,13 @@ cd sgl-amd-mono
 pip install -e .
 ```
 
-### Usage
+## Quick start
+
+DeepSeek-V4.1-Flash on 4 x MI355X:
 
 ```bash
-SGLANG_USE_AITER=1 AITER_BF16_FP8_MOE_BOUND=0 python -m sglang.launch_server \
+SGLANG_USE_AITER=1 AITER_BF16_FP8_MOE_BOUND=0 \
+python -m sglang.launch_server \
   --model-path deepseek-ai/DeepSeek-V4.1-Flash \
   --tp 4 \
   --speculative-algorithm DSPARK \
@@ -70,185 +113,24 @@ SGLANG_USE_AITER=1 AITER_BF16_FP8_MOE_BOUND=0 python -m sglang.launch_server \
   --enable-amd-monokernel
 ```
 
-On gfx950 the decode graph capture fails in AITER's MoE without
-`AITER_BF16_FP8_MOE_BOUND=0`. The flags are those of the serving tests
-(`test/e2e/deepseek_v41_server.py`).
+Each model's launch flags are its recipe under `test/e2e/` (`<model>_server.py`),
+the server its serving tests and CI run. An unsupported setup stops the server
+at startup and names every reason. For PD disaggregation, enable the monokernels
+on the decode server only.
 
-GLM-5.3, with MTP (its NextN layer drafts one chain; a verify step of 4 rows a
-request runs the kernels at batch sizes 1 and 2 at TP8):
-
-```bash
-SGLANG_USE_AITER=1 python -m sglang.launch_server \
-  --model-path zai-org/GLM-5.3 \
-  --tp 8 \
-  --dsa-prefill-backend tilelang \
-  --dsa-decode-backend tilelang \
-  --speculative-algorithm EAGLE \
-  --speculative-num-steps 3 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
-  --enable-amd-monokernel
-```
-
-The MXFP4 checkpoint `amd/GLM-5.3-Quark-MXFP4-AttnFP8` serves with the same flags,
-and so does `amd/GLM-5.2-MXFP4` (MXFP4 routed experts, the rest bf16), whose bf16
-matrices the kernels copy to FP8 once at startup (`sgl_amd_mono/glm53/README.md`).
-
-MiniMax-M3, with an EAGLE3 draft:
-
-```bash
-SGLANG_USE_AITER=1 SGLANG_MINIMAX_M3_INDEX_TOPK_FREQ=1 python -m sglang.launch_server \
-  --model-path amd/MiniMax-M3-MXFP4 \
-  --tp 4 \
-  --quantization quark \
-  --attention-backend aiter \
-  --kv-cache-dtype fp8_e4m3 \
-  --page-size 128 \
-  --speculative-algorithm EAGLE3 \
-  --speculative-draft-model-path Inferact/MiniMax-M3-EAGLE3-GQA \
-  --speculative-num-steps 3 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
-  --enable-amd-monokernel
-```
-
-Kimi-K3 runs at TP8, where the win is on small decode and DSpark verify steps:
-
-```bash
-SGLANG_USE_AITER=1 SGLANG_AITER_K3_OPT=1 python -m sglang.launch_server \
-  --model-path moonshotai/Kimi-K3 --trust-remote-code \
-  --tp 8 \
-  --attention-backend aiter \
-  --speculative-algorithm DSPARK \
-  --speculative-dspark-block-size 7 \
-  --enable-amd-monokernel
-```
-
-Kimi-K3.1, with DFLASH (the launches read and write the ReplaySSM ring):
-
-```bash
-SGLANG_USE_AITER=1 SGLANG_AITER_K3_OPT=1 AITER_FLYDSL_FORCE=1 AITER_SITUV2_A8W4=1 \
-python -m sglang.launch_server \
-  --model-path moonshotai/Kimi-K3.1 --trust-remote-code \
-  --tp 8 \
-  --kv-cache-dtype fp8_e4m3 \
-  --speculative-algorithm DFLASH \
-  --speculative-draft-model-path <its DFlash2 MLA draft> \
-  --speculative-num-draft-tokens 6 \
-  --speculative-draft-attention-backend triton \
-  --enable-linear-replayssm-spec \
-  --enable-amd-monokernel
-```
-
-MiniMax-M3.1-Flash, with DSpark:
-
-```bash
-SGLANG_USE_AITER=1 python -m sglang.launch_server \
-  --model-path MiniMaxAI/MiniMax-M3.1-Flash \
-  --tp 4 \
-  --speculative-algorithm DSPARK \
-  --fp8-gemm-backend aiter \
-  --enable-amd-monokernel
-```
-
-DeepSeek-V4-Pro, on SGLang's two-pool fp8 unified KV:
-
-```bash
-SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton SGLANG_DSV4_UNIFIED_KV_FP8=1 \
-AITER_BF16_FP8_MOE_BOUND=0 python -m sglang.launch_server \
-  --model-path deepseek-ai/DeepSeek-V4-Pro \
-  --tp 8 \
-  --attention-backend dsv4 \
-  --enable-deepseek-v4-fp4-indexer \
-  --page-size 256 \
-  --kv-cache-dtype fp8_e4m3 \
-  --disable-shared-experts-fusion \
-  --cuda-graph-max-bs-decode 8 \
-  --enable-amd-monokernel
-```
-
-`AITER_BF16_FP8_MOE_BOUND=0` makes SGLang's decode run the routed experts on
-MXFP8 activations, as the kernels do.
-
-Qwen3.8-2.4T-A95B:
-
-```bash
-SGLANG_USE_AITER=1 python -m sglang.launch_server \
-  --model-path amd/Qwen3.8-2.4T-A95B-Quark-MXFP4 \
-  --tp 8 \
-  --trust-remote-code \
-  --attention-backend aiter \
-  --kv-cache-dtype fp8_e4m3 \
-  --mamba-ssm-dtype bfloat16 \
-  --enable-amd-monokernel
-```
-
-The serving test uses more flags (`test/e2e/qwen38_a95b_mxfp4_server.py`).
-
-For MoRI PD, enable monokernels only on the decode server
-(`--disaggregation-mode decode --disaggregation-transfer-backend mori`): TP8 for
-DeepSeek-V4-Pro, TP2 or TP4 for DeepSeek-V4.1-Flash. Leave the flag off on prefill;
-both peers must use the same KV layout.
-
-Qwen3.5-397B-A17B-FP8 (128x128 block FP8), with decode graphs at the kernels'
-widths (the flags of `test/e2e/qwen35_a17b_fp8_server.py`):
-
-```bash
-SGLANG_USE_AITER=1 AITER_BF16_FP8_MOE_BOUND=0 python -m sglang.launch_server \
-  --model-path Qwen/Qwen3.5-397B-A17B-FP8 \
-  --tp 4 \
-  --attention-backend aiter \
-  --moe-runner-backend aiter \
-  --cuda-graph-config '{"decode":{"backend":"full","max_bs":8,"bs":[1,2,3,4,5,6,7,8]}}' \
-  --enable-amd-monokernel
-```
-
-The same model with MTP (EAGLE, 3 steps, top-k 1, 4 draft tokens), where the
-monokernel serves the target-verify steps (the flags of
-`test/e2e/qwen35_a17b_fp8_mtp_server.py`, which follow the InferenceX MI355X
-FP8 MTP recipe):
-
-```bash
-SGLANG_USE_AITER=1 SGLANG_USE_AITER_UNIFIED_ATTN=1 AITER_BF16_FP8_MOE_BOUND=0 \
-python -m sglang.launch_server \
-  --model-path Qwen/Qwen3.5-397B-A17B-FP8 \
-  --tp 4 \
-  --attention-backend aiter \
-  --enable-aiter-allreduce-fusion \
-  --page-size 16 \
-  --max-running-requests 8 \
-  --speculative-algorithm EAGLE \
-  --speculative-num-steps 3 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
-  --cuda-graph-config '{"decode":{"backend":"full","max_bs":8,"bs":[1,2,3,4,5,6,7,8]}}' \
-  --enable-amd-monokernel
-```
-
-Qwen3.8-Flash-Next, with its MTP head (one MI355X; the server flags of `test/e2e/qwen38_flash_next_server.py`, which also caps running requests at 16 to step past 8):
-
-```bash
-SGLANG_USE_AITER=1 SGLANG_USE_AITER_UNIFIED_ATTN=1 AITER_FLYDSL_FORCE=1 \
-SGLANG_MAMBA_SSM_DTYPE=bfloat16 SGLANG_USE_AITER_FP8_PER_TOKEN=1 \
-python -m sglang.launch_server \
-  --model-path amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 \
-  --tp 1 \
-  --attention-backend triton \
-  --speculative-algorithm NEXTN \
-  --speculative-num-steps 3 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
-  --cuda-graph-max-bs-decode 8 \
-  --enable-amd-monokernel
-```
-
-If the model, GPU or configuration is not supported, the server refuses to start and lists every reason.
-
-## Repository Structure
+## Repository structure
 
 ```text
 sgl-amd-mono/
 ├── sgl_amd_mono/
+│   ├── __init__.py    # registers each model's spec with SGLang
+│   ├── common/        # HIP device runtime: guarded waits, epochs, peer memory
+│   └── <model>/       # one package per model: spec, forward, check, <isa>/ kernels
+├── scripts/ci/        # the AMD PR test and nightly
+└── test/
+    ├── unit/          # CPU tests: the specs and the SGLang interface contract
+    ├── kernels/       # GPU tests: each launch against SGLang's reference ops
+    └── e2e/           # GPU tests and the serving recipes
 │   ├── common/          # HIP device runtime: guarded waits, epochs, peer memory
 │   ├── deepseek_v4/
 │   │   ├── spec.py      # spec and forward
@@ -335,18 +217,17 @@ pytest test/kernels test/e2e -k qwen38_a95b_mxfp4               # 8 x MI355X, QW
 pytest test/kernels test/e2e -k qwen38_flash_next               # 1 x MI355X, QWEN38_FLASH_NEXT_MODEL_PATH set (the kernel test needs no checkpoint)
 pytest test/kernels test/e2e -k "kimi_k3 and not quark"       # 8 x MI350X or MI355X, KIMI_K3_MODEL_PATH and KIMI_K3_DSPARK_MODEL_PATH set
 pytest test/e2e -k kimi_k3_quark                                # 8 x MI355X, KIMI_K3_QUARK_MODEL_PATH and KIMI_K3_DSPARK_MODEL_PATH set; needs sgl-project/sglang#44362 for K1
-pytest test/kernels test/e2e -k kimi_k3                         # 8 x MI350X or MI355X, KIMI_K3_MODEL_PATH and KIMI_K3_DSPARK_MODEL_PATH set
 pytest test/kernels test/e2e -k qwen3_8_dense                   # 2 x MI350X or MI355X, QWEN3_8_27B_MODEL_PATH set
 ```
 
-Kernel-only time of a DeepSeek-V4.1-Flash layer: `torchrun --nproc-per-node 4 test/kernels/deepseek_v41/time_layer.py --widths 6,12`.
-
-Kernel-only time of the GLM-5.3-Flash launches (no model needed): `torchrun --nproc-per-node 4 test/kernels/glm53_flash/time_layers.py --kind model --rows 2,4,8` (`--kind full` for the whole served step: layer 0 from the tokens, the dense layers, layers 3 to 44 and the tail).
-
 ## Contributing
 
-Format code with [pre-commit](https://pre-commit.com/) (`pre-commit install`). Every module that reads SGLang internals declares them in `SGLANG_READS`. `test/unit/test_contract.py` checks each declared name against the installed SGLang, so an incompatible SGLang change fails on CPU.
+Read [AGENTS.md](AGENTS.md): the dev guide (what belongs in this repository and
+how to write it), the contribution guide (the flow with SGLang and the PR) and
+the CI test guide (unit, kernel and serving tests and the comparison protocol).
+[scripts/ci/README.md](scripts/ci/README.md) describes the AMD PR test and the
+nightly.
 
 ## License
 
-[Apache License 2.0](LICENSE)
+Apache License 2.0. See `LICENSE` and `NOTICE`.
