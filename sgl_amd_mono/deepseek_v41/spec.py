@@ -44,7 +44,6 @@ the reserved dummy slot, as the normal path does.
 from __future__ import annotations
 
 import importlib.util
-import os
 import re
 from typing import Any
 
@@ -76,10 +75,6 @@ from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.deepseek_v41 import CANDIDATES, HF_CONFIG, fused
 
 MAX_ROWS = 48  # the rows a launch takes at most (``layer.MAX_TOKENS``)
-# the monokernel runs steps of up to MONO_MAX rows; with SGLANG_AMD_MONO_ASM_WIDE=1 (TP4),
-# the asm decode layers (asm/layer.py) run the decode and DSpark verify steps above, up to WIDE_MAX
-MONO_MAX, WIDE_MAX = MAX_ROWS, 256
-WIDE = os.environ.get("SGLANG_AMD_MONO_ASM_WIDE", "0") == "1"
 
 _SHARED = ("gate_proj", "up_proj", "down_proj")
 # the checkpoint's shared expert tensors, as the model loader reads them
@@ -143,8 +138,6 @@ SGLANG_READS = {
         "expert_distribution_recorder_mode",
         "disaggregation_mode",
         "disaggregation_transfer_backend",
-        "speculative_num_draft_tokens",
-        "cuda_graph_config",
     ),
     "srt/environ.py": (
         "SGLANG_DSV4_FP4_EXPERTS",
@@ -319,8 +312,6 @@ SGLANG_READS = {
         "compress_ratio",
     ),
     "srt/configs/model_config.py": ("context_len",),
-    # the Engram projection's K shards summed (``_engram_kv``)
-    "srt/distributed/communication_op.py": ("tensor_model_parallel_all_reduce",),
     # a token-parallel step's rows from their owners (``_gather_rows``)
     "srt/distributed/parallel_state.py": (
         "get_tp_group",
@@ -336,20 +327,6 @@ SGLANG_READS = {
         '"tp_rank"',
         '"tp_size"',
         '"tp_group"',
-        # the wide path's widths: the server's resolved decode capture sizes (``_wide_widths``)
-        "get_context",
-        "is_config_namespace_published",
-        "get_exec",
-        "get_spec",
-        '"exec"',
-        '"spec"',
-    ),
-    "srt/model_executor/cuda_graph_config.py": (
-        "Backend",
-        "DISABLED",
-        "decode",
-        "backend",
-        "bs",
     ),
     "srt/utils/common.py": ("get_bool_env_var",),
 }
@@ -470,47 +447,7 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
             "the shared expert's FP8 checkpoint tensors were not seen at load "
             f"(layers {unseen})"
         )
-    if WIDE:
-        from sgl_amd_mono.deepseek_v41.asm.kernels.build import toolchain_missing
-
-        if get_parallel().tp_size != 4:
-            reasons.append("SGLANG_AMD_MONO_ASM_WIDE: the asm decode layers need TP4")
-        if missing := toolchain_missing():
-            reasons.append(
-                f"SGLANG_AMD_MONO_ASM_WIDE: building the asm kernels needs {missing}"
-            )
     return reasons
-
-
-def _wide_widths() -> tuple[int, ...]:
-    """The asm layers' widths: this server's captured decode or DSpark verify rows above
-    MONO_MAX (every width up to WIDE_MAX without graphs), read once its configuration is
-    published. Before that (when the binding aligns the capture sizes) there are none, so
-    the capture sizes stay the monokernel's and the asm layers take the captured sizes as
-    they are."""
-    if not WIDE:
-        return ()
-    from sglang.srt.model_executor.cuda_graph_config import Backend
-    from sglang.srt.runtime_context import get_context, get_exec, get_spec
-
-    ctx = get_context()
-    if not (
-        ctx.is_config_namespace_published("exec")
-        and ctx.is_config_namespace_published("spec")
-    ):
-        return ()
-    sp = get_spec()
-    tokens = (
-        int(sp.speculative_num_draft_tokens or 1) if sp.speculative_algorithm else 1
-    )
-    graph = get_exec().graph.cuda_graph_config
-    if graph is None or graph.decode.backend == Backend.DISABLED:
-        rows = range(MONO_MAX + 1, WIDE_MAX + 1)
-    else:
-        rows = [tokens * bs for bs in graph.decode.bs or []]
-    return tuple(
-        sorted({w for w in rows if MONO_MAX < w <= WIDE_MAX and w % tokens == 0})
-    )
 
 
 def _qkv_linears(attn) -> list:
@@ -786,14 +723,12 @@ def _launch(
     prev_pre,
     capture=None,
     tok_par=False,
-    asm=None,
 ):
     """K1, then K2, of layer ``L``: the previous layer's pending post (x, residual,
     post, comb) and pre in; K2's (x, residual, post, comb, pre) out, this layer's
     post pending. With no post owed (x None) the residual arrives settled: the
     first layer's broadcast embedding (no pre: copy 0), an Engram layer's
-    residual, or a draft stage's input. A step of more than MONO_MAX rows runs
-    the asm decode layers (``asm``)."""
+    residual, or a draft stage's input."""
     from sglang.srt.model_executor.forward_context import (
         get_attn_backend,
         get_token_to_kv_pool,
@@ -801,19 +736,14 @@ def _launch(
 
     from sgl_amd_mono.deepseek_v41.gfx950.runner import SLOT_DTYPES
 
-    if L.swa is None:  # the layer's caches at its first launch (the asm K1's too)
+    x, residual, post, comb = pending_post
+    if L.swa is None:  # the layer's caches, at its first launch
         pool = get_token_to_kv_pool()
         L.swa, L.swa_block = pool.get_swa_raw_buffer(L.i), pool.get_swa_key_page_size()
         if L.ratio:
             # SGLang types the compressed cache as e4m3; K2 addresses its records' bytes
             L.comp = pool.get_extra_key_buffer(L.i).view(torch.uint8)
             L.comp_block = pool.get_extra_key_page_size(L.i)
-    if pending_post[1].shape[0] > MONO_MAX:
-        return asm.layer(
-            L=L, plan=plan, positions=positions, forward_batch=forward_batch,
-            pending_post=pending_post, prev_pre=prev_pre, capture=capture,
-        )  # fmt: skip
-    x, residual, post, comb = pending_post
     backend, M = get_attn_backend(), residual.shape[0]
     if "k1" not in plan.state:
         # the forward's first K1 converts them where needed; a graph records the copies
@@ -1006,13 +936,10 @@ def _index_plane(*, L, M: int, meta, raw_idx) -> tuple:
 class _Built:
     """One rank's monokernels: the runner, each layer's weights, and the forward."""
 
-    def __init__(self, lm, runner, layers: dict, asm=None):
+    def __init__(self, lm, runner, layers: dict):
         self.lm, self.model, self.runner, self._layers = lm, lm.model, runner, layers
-        # the asm decode layers (asm/layer.py) above MONO_MAX rows, or None
-        self.asm = asm
         self._normal_moe = lm.model.layers[min(layers)].mlp
-        # DSpark's captures, [MAX_ROWS, layers * hidden], or WIDE_MAX rows with ``asm``:
-        # K1 writes each layer's block
+        # DSpark's captures, [MAX_ROWS, layers * hidden]: K1 writes each layer's block
         self._packed: torch.Tensor | None = None
 
     def forward(
@@ -1067,9 +994,8 @@ class _Built:
         aux = None if m.dspark_layers_to_capture is None else []
         plan.state["dspark_aux"] = aux
         pending, pre = (None, hc_broadcast(x, m.hc_mult), None, None), None
-        # the asm decode layers compute every row on every rank
-        tok_par = x.shape[0] <= MONO_MAX and self.runner.tok_par(x.shape[0])
-        plan.state["tok_par"] = tok_par
+        plan.state["tok_par"] = self.runner.tok_par(x.shape[0])
+        tok_par = plan.state["tok_par"]
         fuse = fused.enabled()
         for i in range(m.start_layer, m.end_layer):
             engram = m.layers[i].engram
@@ -1131,8 +1057,8 @@ class _Built:
                 forward_batch,
                 input_ids=input_ids,
             )
-        # Engram.forward on the staged rows; each rank projects its 1 / tp of K
-        kv = self._engram_kv(engram, rows.flatten(-2))
+        # Engram.forward on the staged rows
+        kv, _ = engram.wkv(rows.flatten(-2))
         if pending[0] is not None:
             return fused.post_gate(engram, m.layers[i - 1], pending, kv, input_ids)
         return engram_gate(
@@ -1145,24 +1071,6 @@ class _Built:
             input_ids if engram.image_token_id is not None else None,
             engram.image_token_id,
         )
-
-    def _engram_kv(self, engram, x: torch.Tensor) -> torch.Tensor:
-        """``engram.wkv(x)`` as each rank's 1 / tp of K, then summed on the custom
-        all-reduce: the projection is replicated, so every rank would read all 157 MB."""
-        from sglang.srt.distributed import tensor_model_parallel_all_reduce
-
-        shards = self.__dict__.setdefault("_engram_kshards", {})
-        key = id(engram)
-        if key not in shards:
-            no_capture_engram = torch.cuda.is_current_stream_capturing()
-            # the shard's weights are copies: made at the first (eager) call only
-            shards[key] = None if no_capture_engram else _k_shard(engram.wkv)
-        shard = shards[key]
-        if shard is None:
-            return engram.wkv(x)[0]
-        linear, k0, k1 = shard
-        part, _ = linear(x[:, k0:k1].contiguous())
-        return tensor_model_parallel_all_reduce(part)
 
     def _engram_rows(self, hash_ids) -> dict:
         """Every Engram layer's rows of the step by hash layer, staged ahead of the
@@ -1235,7 +1143,7 @@ class _Built:
         out = _launch(
             self.runner, L, plan, positions, forward_batch, pending_post, prev_pre,
             capture=lambda L, M: self._capture(plan, L, M),
-            tok_par=plan.state["tok_par"], asm=self.asm,
+            tok_par=plan.state["tok_par"],
         )  # fmt: skip
         return _boundary_out(L.module, defer_post, *out)
 
@@ -1268,8 +1176,7 @@ class _Built:
         if self._packed is None:
             no_capture("DSpark's capture buffer")
             self._packed = self.runner.res_mid.new_empty(
-                WIDE_MAX if self.asm is not None else MAX_ROWS,
-                len(order) * self.runner.res_mid.shape[-1],
+                MAX_ROWS, len(order) * self.runner.res_mid.shape[-1]
             )
         h = self.runner.res_mid.shape[-1]
         j = order.index(L.i)
@@ -1293,51 +1200,6 @@ class _Built:
         )
         for m in range(1, MAX_ROWS + 1):
             moe.forward_normal(x[:m], return_moe_output=True)
-
-
-# a block-FP8 linear's tensors and the K columns an entry of each covers
-_K_BLOCKED = {"weight": 1, "weight_scale_inv": 32, "weight_scale_mx_e8m0": 32}
-
-
-def _k_shard(linear):
-    """(this rank's 1 / tp of a replicated block-FP8 linear's K as a linear of its own,
-    K begin, K end), or None where its layout is not the one known."""
-    import copy
-
-    from sglang.srt.distributed import get_tp_group
-
-    group = get_tp_group()
-    tp, rank = group.world_size, group.rank_in_group
-    w = getattr(linear, "weight", None)
-    present = {k for k, v in vars(linear).items() if isinstance(v, torch.Tensor)}
-    present |= {k for k, _ in linear.named_parameters(recurse=False)}
-    if (
-        tp == 1
-        or w is None
-        or w.dim() != 2
-        or w.shape[1] % (32 * tp)
-        or present != set(_K_BLOCKED)
-        or getattr(linear, "mxfp8_aiter_preshuffled", False)
-        or getattr(linear, "bias", None) is not None
-    ):
-        return None
-    n, k = w.shape
-    for name, cols in _K_BLOCKED.items():
-        if getattr(linear, name).shape != (n // cols, k // cols):
-            return None
-    kk = k // tp
-    k0 = rank * kk
-    shard = copy.copy(linear)
-    shard._parameters = dict(linear._parameters)
-    shard._buffers = dict(linear._buffers)
-    for name, cols in _K_BLOCKED.items():
-        part = getattr(linear, name)[:, k0 // cols : (k0 + kk) // cols].contiguous()
-        if name in linear._parameters:
-            shard._parameters[name] = torch.nn.Parameter(part, requires_grad=False)
-        else:
-            shard.__dict__[name] = part
-    shard.input_size = shard.input_size_per_partition = kk
-    return shard, k0, k0 + kk
 
 
 def _longest_context(hf_config) -> int:
@@ -1385,39 +1247,21 @@ def _build(model, hf_config, ctx) -> _Built:
     }
     k2 = {(L.ratio > 0, L.index) for L in layers.values()}
     # ranks share FlyDSL's disk cache (a lock per kernel), so each starts at its own slice
-    widths = [w for w in ctx.widths if w <= MONO_MAX]
+    widths = list(ctx.widths)
     start = len(widths) * p.tp_rank // p.tp_size
     for m in widths[start:] + widths[:start]:
         runner.precompile(m, k1=k1, k2=k2, k2i=k2i, tok_par=runner.tok_par(m))
     glue.prewarm(device)
     fused.prewarm(model)
-    asm = None
-    if max(ctx.widths) > MONO_MAX:
-        from sgl_amd_mono.deepseek_v41.asm.layer import AsmLayers
-
-        # collective (IPC buffers): every rank builds it here, in the same order
-        asm = AsmLayers(
-            rank=p.tp_rank, cpu_group=p.tp_group.cpu_group, tp=p.tp_size,
-            deadline_s=ctx.deadline_s,
-        )  # fmt: skip
-        for i, L in layers.items():
-            asm.add_layer(i, L)
-    return _Built(model, runner, layers, asm=asm)
+    return _Built(model, runner, layers)
 
 
-class _Spec(MonoSpec, frozen=True):
-    def widths(self, isa: str) -> tuple[int, ...]:
-        """The monokernel's widths, and the asm layers' (``_wide_widths``) on gfx950."""
-        wide = _wide_widths() if isa == "gfx950" else ()
-        return tuple(sorted({*self.devices[isa].widths, *wide}))
-
-
-SPEC = _Spec(
+SPEC = MonoSpec(
     name="deepseek_v41_hip",
     devices={
         "gfx950": DeviceLimits(
             widths=tuple(range(1, MAX_ROWS + 1)),
-            tp_sizes=(2, 4, 8),
+            tp_sizes=(2, 4),
             resident_blocks=BLOCKS,
         )
     },
@@ -1461,9 +1305,6 @@ SPEC = _Spec(
     api_version=1,  # SGLang's MONOKERNEL_API_VERSION
     config_disable_reasons=_config_disable_reasons,
     load_tensor=_load_tensor,
-    # a routed step scores every index source with K2i (_select); the asm layers' K1
-    # (SGLang's attention half) runs SGLang's decode indexer, which reads it
-    unread_metadata=frozenset()
-    if WIDE
-    else frozenset({StepMetadata.LOW_RATIO_DECODE_SCHEDULE}),
+    # a routed step scores every index source with K2i (_select)
+    unread_metadata=frozenset({StepMetadata.LOW_RATIO_DECODE_SCHEDULE}),
 )
