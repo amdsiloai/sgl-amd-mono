@@ -275,7 +275,7 @@ SPEC = MonoSpec(
     devices={
         "gfx950": DeviceLimits(
             widths=tuple(range(1, target.MAX_ROWS + 1)),
-            tp_sizes=(2, 4, 8),
+            tp_sizes=(2, 4),
             resident_blocks=BLOCKS,
         )
     },

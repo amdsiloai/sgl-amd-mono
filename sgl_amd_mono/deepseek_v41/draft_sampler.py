@@ -77,6 +77,7 @@ class _Entries:
     @property
     def built(self):
         return self
+
     def summary(self) -> str:
         return "the sampled DSpark draft's Markov block"
 

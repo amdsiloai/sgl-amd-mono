@@ -139,11 +139,6 @@ def _spin_masked(load, pending, gap, first=None):
     return v
 
 
-# a word many CTAs publish at once gets a 128-byte line of its own (16 pairs): stores
-# from many CUs into one line serialize where the line lives
-FLAG_STRIDE = 16
-
-
 class Space(Enum):
     SCRATCH = "scratch"  # this GPU's memory: device-scope hand-off between CTAs
     PEER = "peer"  # a peer-symmetric region: system-scope hand-off between GPUs
@@ -275,6 +270,7 @@ class Mailbox:
             return fx.Vector.from_elements(words, fx.Int32)
 
         return unpack(_spin_masked(load, pending, gap))
+
     def poll_issue(self, specs):
         """Issue the first loads of ``poll(specs)`` (at most ``POLL_MAX``) now, ahead of
         loads that would otherwise hold their results back (loads return in issue
