@@ -441,6 +441,8 @@ def test_dsa_post_warmup_bumps_epoch_and_deduplicates_variants(monkeypatch) -> N
     dispatched = _dispatch_directly(monkeypatch)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(wide, "_gram_cache", lambda: False)
+    # the launches compile in place, not in prebuild workers (common/prebuild.py)
+    monkeypatch.setenv("SGLANG_AMD_MONO_PREBUILD", "0")
 
     b = 32
     w, built = _dsa_warmup_wide(b)
@@ -458,6 +460,8 @@ def test_dsa_post_warmup_builds_the_step_gram_cache(monkeypatch) -> None:
     dispatched = _dispatch_directly(monkeypatch)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(wide, "_gram_cache", lambda: True)
+    # the launches compile in place, not in prebuild workers (common/prebuild.py)
+    monkeypatch.setenv("SGLANG_AMD_MONO_PREBUILD", "0")
 
     b = 32
     w, built = _dsa_warmup_wide(b)
