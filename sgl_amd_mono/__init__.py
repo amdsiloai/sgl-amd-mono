@@ -27,6 +27,10 @@ SPECS = {
         "DeepseekV4ForCausalLMDSpark",
         "deepseek_v41",
     ): "sgl_amd_mono.deepseek_v41.draft:SPEC",
+    (
+        "DeepseekV4ForCausalLMDSpark",
+        "deepseek_v4",
+    ): "sgl_amd_mono.deepseek_v4.draft:SPEC",
     ("Glm5NextForConditionalGeneration", None): "sgl_amd_mono.glm53_flash.spec:SPEC",
     ("ErgoForCausalLM", None): "sgl_amd_mono.ergo.spec:SPEC",
     ("DSparkDraftModel", "qwen3"): "sgl_amd_mono.ergo.draft:SPEC",
@@ -52,7 +56,6 @@ SPECS = {
     ("Qwen4ExpForConditionalGeneration", None): "sgl_amd_mono.qwen4_exp.spec:SPEC",
     ("MuseSparkForConditionalGeneration", None): "sgl_amd_mono.muse_spark.spec:SPEC",
     ("DFlash2DraftModel", None): "sgl_amd_mono.muse_spark.draft:SPEC",
-    ("Qwen3_5ForConditionalGeneration", None): "sgl_amd_mono.qwen3_8_dense.spec:SPEC",
 }
 
 # The other implementations of a model's monokernels (another kernel language, e.g.
