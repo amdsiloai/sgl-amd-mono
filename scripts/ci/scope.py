@@ -8,7 +8,7 @@
 READMEs and its spec registry; nothing from the PR runs here. Writes ``scope.json``
 (``common`` and the models, each with its checks) and, under GitHub Actions, the
 ``matrix`` (the models: a JSON list of {model, checks}, the checks comma-separated),
-``common_checks``, ``has_models`` and ``title_type`` step outputs.
+``common_checks``, ``has_models``, ``title_type`` and ``full`` step outputs.
 """
 
 import argparse
@@ -22,10 +22,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from models import (  # noqa: E402
+    CANARY_MODELS,
     GAIN_TYPES,
     MAX_PACKAGES_MEASURED,
     MODELS,
     SHARED_PATHS,
+    SPEED_TYPES,
     checks_for,
 )
 
@@ -38,11 +40,15 @@ REGISTRY, TABLES = "sgl_amd_mono/__init__.py", ("SPECS", "IMPLEMENTATIONS")
 
 
 def package_of(path: str):
-    """The model package a path belongs to: sgl_amd_mono/<pkg>/..., or a test of it."""
+    """The model package a path belongs to: sgl_amd_mono/<pkg>/..., or a GPU test of it.
+
+    ``test/unit/`` runs only in ``test (common)`` and ``unit-tests (CPU)``, never in
+    ``test (<model>)``, so unit-test paths return None here.
+    """
     parts = Path(path).parts
     if len(parts) > 2 and parts[0] == "sgl_amd_mono":
         return parts[1]
-    if len(parts) > 2 and parts[0] == "test":
+    if len(parts) > 2 and parts[0] == "test" and parts[1] != "unit":
         name = Path(path).stem
         # test/kernels/<pkg>/..., test/e2e/<pkg>_server.py, test/*/test_<pkg>_*.py:
         # the longest package name that prefixes the file's or its directory's name
@@ -117,22 +123,94 @@ def registered(files, pr_dir: Path):
 TESTS_ONLY = (
     "no server-speed or server-accuracy: the served kernels are the base branch's"
 )
-SPEED_ONLY = "no server-accuracy"
+NO_ACCURACY = (
+    "no server-accuracy (fast PR gate: add run-ci-accuracy or run-ci-full for GSM8K)"
+)
+NO_SPEED = "no server-speed (non-[Perf] PR: add run-ci-perf to measure)"
 
 
-def models_for(files, pr_dir: Path):
+def _canary_subset(candidates) -> list[str]:
+    """Pick up to ``len(CANARY_MODELS)`` representative models from ``candidates``,
+    preferring ``CANARY_MODELS`` and filling deterministically from the rest."""
+    limit = len(CANARY_MODELS)
+    chosen = [k for k in CANARY_MODELS if k in candidates]
+    for k in sorted(candidates):
+        if len(chosen) >= limit:
+            break
+        if k not in chosen:
+            chosen.append(k)
+    return chosen
+
+
+def _shared_e2e_models(
+    shared_e2e: set[str], pr_dir: Path, *, run_all: bool
+) -> list[str]:
+    """PR models whose ``e2e_tests`` import a changed shared helper under ``test/e2e/``
+    (falling back to served e2e models when the checkout lacks the files). Capped to
+    ``len(CANARY_MODELS)`` representative models unless ``run_all``."""
+    stems = {Path(f).stem for f in shared_e2e}
+    e2e_pr = {
+        k: m
+        for k, m in PR_MODELS.items()
+        if m.get("e2e_tests") and m.get("paths") and not m.get("blocked")
+    }
+    matched: list[str] = []
+    inspected = False
+    for k, m in e2e_pr.items():
+        for rel in m["e2e_tests"]:
+            path = pr_dir / rel
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+            except (OSError, SyntaxError):
+                continue
+            inspected = True
+            if any(
+                (isinstance(node, ast.ImportFrom) and node.module in stems)
+                or (
+                    isinstance(node, ast.Import)
+                    and any(a.name in stems for a in node.names)
+                )
+                for node in ast.walk(tree)
+            ):
+                matched.append(k)
+                break
+    candidates = matched if (matched or inspected) else list(e2e_pr)
+    return candidates if run_all else _canary_subset(candidates)
+
+
+def _checks_note(*, speed: bool, accuracy: bool) -> str:
+    parts = []
+    if not accuracy:
+        parts.append(NO_ACCURACY)
+    if not speed:
+        parts.append(NO_SPEED)
+    return "; ".join(parts)
+
+
+def models_for(
+    files,
+    pr_dir: Path,
+    *,
+    run_speed: bool = False,
+    run_all: bool = False,
+    run_accuracy: bool = False,
+):
     """The models a file list runs: {model: (why, speed, accuracy)}, the last two
-    as ``models.checks_for`` takes them. Every model job runs server-startup,
-    server-tests, kernel-tests and kernel-speed, and on top of them:
+    as ``models.checks_for`` takes them. For each selected model job:
 
-    * its own package code (``sgl_amd_mono/<pkg>/``) changed: server-speed and
-      server-accuracy;
-    * shared code changed (every model runs, and ``common``), or code changed in
-      more than ``MAX_PACKAGES_MEASURED`` model packages (a refactor): server-speed;
+    * ``accuracy`` is enabled when ``run_accuracy`` is True (``run-ci-accuracy``,
+      ``run-ci-extra``, or ``run-ci-full``) and package/shared/spec code changed;
+    * ``speed`` is enabled when ``run_speed`` is True (``[Perf]`` PR or
+      ``run-ci-perf``) and package/shared/spec code changed;
+    * shared code changed, or code changed in more than ``MAX_PACKAGES_MEASURED``
+      model packages (a refactor): the 2-model canary gate (``CANARY_MODELS``, or
+      all models with ``run_all`` / ``run-ci-all``);
     * a registry entry it uses (one of its ``archs``, or of its packages) changed, and
-      nothing else in the registry: server-speed;
-    * only its tests changed: neither, which would measure the same kernels as
-      the base branch.
+      nothing else in the registry;
+    * only its tests changed: neither ``speed`` nor ``accuracy``, which would
+      measure the same kernels as the base branch.
 
     ``common`` (unit-tests and the common kernel-tests) also runs when no model changed."""
     # (a renamed file counts for its old path too)
@@ -145,11 +223,24 @@ def models_for(files, pr_dir: Path):
     def changed_in(m, pkgs):
         return ", ".join(sorted(set(m["packages"]) & pkgs))
 
+    def with_note(why: str, *, speed: bool, accuracy: bool) -> str:
+        note = _checks_note(speed=speed, accuracy=accuracy)
+        return f"{why}; {note}" if note else why
+
     models = {
         key: (f"{changed_in(m, tests)} tests changed; {TESTS_ONLY}", False, False)
         for key, m in PR_MODELS.items()
         if set(m["packages"]) & tests
     }
+    shared_e2e = {
+        f
+        for f in changed
+        if f.startswith("test/e2e/") and f.endswith(".py") and package_of(f) is None
+    }
+    if shared_e2e:
+        why = f"shared e2e helper changed ({', '.join(sorted(shared_e2e)[:3])}); {TESTS_ONLY}"
+        for key in _shared_e2e_models(shared_e2e, pr_dir, run_all=run_all):
+            models.setdefault(key, (why, False, False))
     shared = {f for f in changed if f.startswith(SHARED_PATHS)}
     specs = registered(files, pr_dir) if REGISTRY in shared else set()
     if specs is not None:
@@ -157,30 +248,69 @@ def models_for(files, pr_dir: Path):
         for key, m in PR_MODELS.items():
             if hit := specs & {*m["packages"], *m.get("archs", specs)}:
                 why = f"the registered spec of {', '.join(sorted(hit))} changed"
-                models[key] = (f"{why}; {SPEED_ONLY}", True, False)
+                models[key] = (
+                    with_note(why, speed=run_speed, accuracy=run_accuracy),
+                    run_speed,
+                    run_accuracy,
+                )
     if shared:
         why = f"shared code changed ({', '.join(sorted(shared)[:3])})"
-        models = {k: (f"{why}; {SPEED_ONLY}", True, False) for k in PR_MODELS}
+        if run_all:
+            targets = list(PR_MODELS)
+            gate_why = why
+        else:
+            targets = [k for k in CANARY_MODELS if k in PR_MODELS]
+            gate_why = (
+                f"{why} (canary gate: {len(targets)} of {len(PR_MODELS)} models; "
+                "add run-ci-all for all models)"
+            )
+        models.update(
+            {
+                k: (
+                    with_note(gate_why, speed=run_speed, accuracy=run_accuracy),
+                    run_speed,
+                    run_accuracy,
+                )
+                for k in targets
+            }
+        )
         models["common"] = (why, False, False)
     touched = {key: m for key, m in PR_MODELS.items() if set(m["packages"]) & code}
     pkgs = code & {p for m in touched.values() for p in m["packages"]}
     if len(pkgs) > MAX_PACKAGES_MEASURED:
         why = f"code changed in {len(pkgs)} model packages, more than {MAX_PACKAGES_MEASURED}"
+        if run_all:
+            selected = list(touched)
+            gate_why = why
+        else:
+            selected = _canary_subset(touched)
+            gate_why = (
+                f"{why} (canary gate: {len(selected)} of {len(touched)} models; "
+                "add run-ci-all for all touched models)"
+            )
         models.setdefault("common", (why, False, False))
         models.update(
             {
                 key: (
-                    f"{why}; {SPEED_ONLY}",
-                    True,
-                    False,
+                    with_note(gate_why, speed=run_speed, accuracy=run_accuracy),
+                    run_speed,
+                    run_accuracy,
                 )
-                for key in touched
+                for key in selected
             }
         )
     else:
         models.update(
             {
-                key: (f"{changed_in(m, code)} changed", True, True)
+                key: (
+                    with_note(
+                        f"{changed_in(m, code)} changed",
+                        speed=run_speed,
+                        accuracy=run_accuracy,
+                    ),
+                    run_speed,
+                    run_accuracy,
+                )
                 for key, m in touched.items()
             }
         )
@@ -197,6 +327,8 @@ def models_for(files, pr_dir: Path):
             f"{', '.join(left_out)} not in the PR test (a dispatch with models runs it)"
         )
         return {"common": (why, False, False)}
+    if any(f.startswith("test/unit/") for f in changed):
+        return {"common": ("only unit tests changed", False, False)}
     return {"common": ("no model in the CI changed", False, False)}
 
 
@@ -269,8 +401,33 @@ def main():
     ap.add_argument("--title", required=True)
     ap.add_argument("--pr-dir", required=True)
     ap.add_argument("--models", default="", help="comma-separated: run these instead")
+    ap.add_argument(
+        "--speed",
+        action="store_true",
+        help="run server-speed even for non-[Perf] PRs (run-ci-perf label)",
+    )
+    ap.add_argument(
+        "--all-models",
+        action="store_true",
+        help="run every PR/touched model instead of the canary gate (run-ci-all label)",
+    )
+    ap.add_argument(
+        "--accuracy",
+        action="store_true",
+        help="run server-accuracy (GSM8K; GPQA too with run-ci-extra) on the PR",
+    )
+    ap.add_argument(
+        "--full",
+        action="store_true",
+        help="run full PR suite (server-startup, full e2e/kernel suites, server-accuracy)",
+    )
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+
+    m = TITLE.match(args.title)
+    title_type = m.group(1) if m else ""
+    run_speed = args.speed or (title_type in SPEED_TYPES)
+    run_full = args.full or bool(args.models.strip())
 
     files = json.loads(Path(args.files).read_text())
     if args.models.strip():
@@ -280,19 +437,24 @@ def main():
             sys.exit(f"unknown models {unknown}; known: common, {sorted(MODELS)}")
         models = {k: ("requested", True, True) for k in keys}
     else:
-        models = models_for(files, Path(args.pr_dir))
-    # every run tests `common` first, as a job of its own
-    models.setdefault("common", ("every PR runs it before its models", False, False))
+        models = models_for(
+            files,
+            Path(args.pr_dir),
+            run_speed=run_speed,
+            run_all=args.all_models,
+            run_accuracy=args.accuracy or args.full,
+        )
+    # every run tests `common` alongside its models
+    models.setdefault("common", ("every PR runs it", False, False))
     models = {
-        k: {"why": why, "checks": checks_for(k, "pr", speed, accuracy)}
+        k: {"why": why, "checks": checks_for(k, "pr", speed, accuracy, full=run_full)}
         for k, (why, speed, accuracy) in models.items()
     }
-    m = TITLE.match(args.title)
-    title_type = m.group(1) if m else ""
     scope = {
         "models": models,
         "title_type": title_type,
         "needs_gain": title_type in GAIN_TYPES,
+        "full": run_full,
         "rules": {
             "codeowners": codeowners_rule(files),
             "doc": doc_rule(files, Path(args.pr_dir)),
@@ -304,7 +466,7 @@ def main():
     print(json.dumps(scope, indent=2))
     if out := os.environ.get("GITHUB_OUTPUT"):
         with open(out, "a") as f:
-            # the model jobs; `common` is a job of its own, before them
+            # the model jobs; `common` is a job of its own, in parallel with them
             matrix = [
                 {"model": k, "checks": ",".join(v["checks"])}
                 for k, v in sorted(models.items())
@@ -314,6 +476,7 @@ def main():
             f.write(f"common_checks={','.join(models['common']['checks'])}\n")
             f.write(f"has_models={str(bool(matrix)).lower()}\n")
             f.write(f"title_type={title_type}\n")
+            f.write(f"full={str(run_full).lower()}\n")
 
 
 if __name__ == "__main__":
