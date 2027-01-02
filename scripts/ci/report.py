@@ -460,11 +460,19 @@ def job_section(key, r, why="", env=None, run="test", log_url=""):
     job's own summary) it shows its whole Env block. ``log_url``: the job's page,
     linked from a pytest check that failed or warns."""
     node = "-".join(str(r.get("node", "")).split("-")[-2:])
+    speed_node = "-".join(str(r.get("speed_node", "")).split("-")[-2:])
+    if node and speed_node and speed_node != node:
+        node = f"{node} (speed {speed_node})"
     lines = [f"### {job_name(key, r, run)}" + (f" · node {node}" if node else ""), ""]
     if r.get("not_run"):
         # `common` failed: this one never started
         return "\n".join([*lines, f"⏭️ Not run: {r['not_run']}."])
-    if why and why not in ("requested", "every PR runs it before its models"):
+    if why and why not in (
+        "requested",
+        "every PR runs it",
+        # compat: in-flight pr-test-amd runs started before parallel common; remove once drained
+        "every PR runs it before its models",
+    ):
         lines += [f"Runs because {why}.", ""]
     if str(r.get("baseline", "")).startswith("monokernels off"):
         lines += [f"Speed baseline: {r['baseline']}.", ""]
@@ -667,8 +675,7 @@ def best_gain(key, r):
     return max(gains, default=None)
 
 
-# Set by --not-run: why the jobs without a result never started (an earlier job of
-# the PR test failed)
+# compat: in-flight pr-test-amd runs started before parallel common pass --not-run; remove once drained
 NOT_RUN_WHY = ""
 
 

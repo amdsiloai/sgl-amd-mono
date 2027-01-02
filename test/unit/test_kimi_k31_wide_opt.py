@@ -9,8 +9,8 @@ import torch
 from sgl_amd_mono.kimi_k31 import opt, wide
 
 
-def test_default_option_word_is_every_bit(monkeypatch) -> None:
-    """A server runs every option bit unless ``SGLANG_AMD_MONO_K31_WIDE_OPT`` gives another word (0: none)."""
+def test_default_option_word_is_every_bit() -> None:
+    """A server runs every settled option bit (``opt.WIDE_OPT``)."""
     bits = [
         v
         for k, v in vars(opt).items()
@@ -18,10 +18,7 @@ def test_default_option_word_is_every_bit(monkeypatch) -> None:
     ]
     assert all(v > 0 and v & (v - 1) == 0 for v in bits) and len(set(bits)) == len(bits)
     assert sum(bits) == opt.WIDE_OPT
-    monkeypatch.delenv(name="SGLANG_AMD_MONO_K31_WIDE_OPT", raising=False)
     assert wide._layer_opt() == opt.WIDE_OPT
-    monkeypatch.setenv(name="SGLANG_AMD_MONO_K31_WIDE_OPT", value="0")
-    assert wide._layer_opt() == 0
 
 
 def test_default_option_word_tiles_meet_the_tile_constraints() -> None:
@@ -82,8 +79,7 @@ def test_step_builds_follow_the_layer_order(monkeypatch, gram_cache: bool) -> No
 def _kda_warmup_wide(monkeypatch, b):
     """KDA layers 1-4 of one variant and weight format: 2 is a copy of 1, 3 differs from it only in eps, 4 only in
     onorm_eps."""
-    from aiter.ops.flydsl.kernels import tensor_shim
-
+    from sgl_amd_mono.common import precompile
     from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
 
     def kda(i, eps=1e-6, onorm_eps=1e-5):
@@ -118,9 +114,9 @@ def _kda_warmup_wide(monkeypatch, b):
         built.append((pk.i, v, gram_cached)) or (lambda *args: None)
     )
     w._launch_args = lambda *args: ()
-    w._ensure = lambda *, b, L: dict(cfg=None, core=None)
+    w._ensure = lambda *, b, L: dict(cfg=None, core=None, dsa_pre=None)
     monkeypatch.setattr(pa, "kda_table", lambda *args, **kwargs: None)
-    monkeypatch.setattr(tensor_shim, "_run_compiled", lambda exe, *args: exe(*args))
+    monkeypatch.setattr(precompile, "run_compiled", lambda exe, *args: exe(*args))
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     return w, built
